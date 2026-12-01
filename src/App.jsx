@@ -18,10 +18,13 @@ import {
   LoaderCircle,
   ShieldCheck,
   Plane,
-  ArrowLeftRight
+  ArrowLeftRight,
+  Camera,
+  Image as ImageIcon
 } from 'lucide-react';
 
 import { storage } from './utils/storage';
+import { scanReceipt, savePasscode } from './utils/receipt';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import InstallPrompt from './components/InstallPrompt';
@@ -172,6 +175,13 @@ const App = () => {
 
   const [expenseCurrency, setExpenseCurrency] = useState('USD');
 
+  // Receipt scan: the result only fills in the expense form, nothing is saved until Log is tapped
+  const [expenseDate, setExpenseDate] = useState('');
+  const [isScanning, setIsScanning] = useState(false);
+  const [scanNote, setScanNote] = useState(null);
+  const [passcodeFile, setPasscodeFile] = useState(null);
+  const [passcode, setPasscode] = useState('');
+
   // Exchange Form States
   const [exchangeMode, setExchangeMode] = useState('buy');
   const [exchangeCurrency, setExchangeCurrency] = useState('ZAR');
@@ -273,15 +283,65 @@ const App = () => {
       await storage.addExpense({
         description: expenseDesc,
         amount: amount,
-        date: new Date().toLocaleDateString(),
+        date: (expenseDate ? new Date(`${expenseDate}T00:00`) : new Date()).toLocaleDateString(),
         // Expenses without a currency are USD
         ...(activeExpenseCurrency !== 'USD' && { currency: activeExpenseCurrency })
       });
       setExpenseDesc('');
       setExpenseAmount('');
+      setExpenseDate('');
+      setScanNote(null);
     } finally {
       setIsSyncing(false);
     }
+  };
+
+  const handleReceipt = async (file) => {
+    if (!file) return;
+    setIsScanning(true);
+    setScanNote(null);
+    setPasscodeFile(null);
+    try {
+      const { merchant, total, currency, date } = await scanReceipt(file);
+      const code = currency?.toUpperCase();
+      const payable = !code || expenseCurrencies.includes(code);
+      const hasTotal = Number.isFinite(total) && total > 0;
+      const day = /^\d{4}-\d{2}-\d{2}$/.test(date) && !isNaN(new Date(`${date}T00:00`)) ? date : '';
+
+      setExpenseDesc(merchant || '');
+      // Never put a foreign total into the USD field
+      setExpenseAmount(hasTotal && payable ? String(total) : '');
+      setExpenseDate(day);
+      if (code) setExpenseCurrency(payable ? code : 'USD');
+
+      const warnings = [];
+      if (!payable) {
+        warnings.push(`This receipt is in ${code}${hasTotal ? ` (${total})` : ''} and you have no ${code} wallet. Enter the USD amount, or record an exchange under Buckets first.`);
+      } else if (!hasTotal) {
+        warnings.push("Couldn't read the total.");
+      } else if (!code) {
+        warnings.push(`Couldn't tell the currency, so check that ${activeExpenseCurrency} is right.`);
+      }
+      if (!merchant) warnings.push("Couldn't read the shop name.");
+      if (!day) warnings.push("Couldn't read the date, so today will be used.");
+      setScanNote({ warn: warnings.length > 0, text: warnings.join(' ') || 'Filled in from your receipt. Check it, then tap Log.' });
+    } catch (error) {
+      if (error.code === 'passcode') {
+        setPasscodeFile(file);
+      } else {
+        setScanNote({ warn: true, text: error.message });
+      }
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const submitPasscode = (e) => {
+    e.preventDefault();
+    if (!passcode.trim()) return;
+    savePasscode(passcode.trim());
+    setPasscode('');
+    handleReceipt(passcodeFile);
   };
 
   const deleteExpense = async (id) => {
@@ -1022,6 +1082,59 @@ const App = () => {
               )}
             </SectionHeader>
 
+            <div className="grid grid-cols-2 gap-2 mb-2">
+              {[
+                { label: 'Scan receipt', icon: Camera, capture: 'environment' },
+                { label: 'From photos', icon: ImageIcon }
+              ].map(({ label, icon: Icon, capture }) => (
+                <label
+                  key={label}
+                  className={`h-12 px-3 flex items-center justify-center gap-2 rounded-xl border border-line bg-surface text-ink text-sm font-semibold whitespace-nowrap focus-within:border-brand ${isScanning ? 'opacity-50' : 'cursor-pointer active:scale-[.98] transition-transform'}`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  {label}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture={capture}
+                    disabled={isScanning || isSyncing}
+                    onChange={(e) => { handleReceipt(e.target.files[0]); e.target.value = ''; }}
+                    className="sr-only"
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div aria-live="polite">
+              {isScanning && (
+                <p className="flex items-center gap-2 px-1 py-2 text-sm text-muted">
+                  <LoaderCircle className="w-4 h-4 animate-spin" /> Reading your receipt…
+                </p>
+              )}
+              {scanNote && (
+                <p className={`px-1 py-2 text-sm ${scanNote.warn ? 'text-spend' : 'text-brand'}`}>{scanNote.text}</p>
+              )}
+            </div>
+
+            {passcodeFile && (
+              <form onSubmit={submitPasscode} className="p-4 mb-2 rounded-2xl bg-canvas border border-line">
+                <p className="text-sm text-muted mb-3">
+                  Enter your scan passcode. If you entered one before, it didn't match. Scanned photos are sent to Anthropic to be read; FundFlow doesn't keep them.
+                </p>
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    aria-label="Scan passcode"
+                    className={fieldClass}
+                    value={passcode}
+                    onChange={(e) => setPasscode(e.target.value)}
+                  />
+                  <button type="submit" className={primaryButtonClass}>Scan</button>
+                </div>
+              </form>
+            )}
+
             <form onSubmit={addExpense} className="space-y-2 mb-6">
               {expenseCurrencies.length > 1 && (
                 <div className="flex p-1 rounded-xl bg-sunken" role="group" aria-label="Pay from">
@@ -1055,10 +1168,21 @@ const App = () => {
                   value={expenseAmount}
                   onChange={(e) => setExpenseAmount(e.target.value)}
                 />
-                <button type="submit" disabled={isSyncing} className={primaryButtonClass}>
+                <button type="submit" disabled={isSyncing || isScanning} className={primaryButtonClass}>
                   Log
                 </button>
               </div>
+              {expenseDate && (
+                <label className="flex items-center justify-between gap-3 px-1 text-sm text-muted">
+                  Receipt date
+                  <input
+                    type="date"
+                    className="h-10 px-3 rounded-xl bg-sunken text-ink text-base outline-none"
+                    value={expenseDate}
+                    onChange={(e) => setExpenseDate(e.target.value)}
+                  />
+                </label>
+              )}
             </form>
 
             {sortedExpenses.length === 0 ? (
